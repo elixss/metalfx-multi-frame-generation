@@ -1,0 +1,112 @@
+# MetalFX Multi Frame Generation
+
+3x and 4x frame generation for iPhone, iPad and Mac, built on top of Apple's MetalFX.
+
+MetalFX frame interpolation creates **one** frame between two rendered ones. This project runs MetalFX once per frame pair and adds the missing frames with its own Metal shaders. 30 rendered FPS become up to 120 displayed FPS.
+
+> [!WARNING]
+> **This is a proof of concept.** Pull requests and issues are not reviewed, and there is no support.
+>
+> Provided as is, without warranty. Use at your own risk. Forks are welcome.
+
+## Hardware you need
+
+| | Requirement |
+|---|---|
+| **GPU** | Apple5 family or newer: **A12 or newer, any M-series chip**. This is Apple's minimum for MetalFX frame interpolation. |
+| **System** | **iOS 26, iPadOS 26 or macOS 26** or newer. The device also has to be able to run that version. |
+| **Display** | **120 Hz for 3x and 4x** (ProMotion iPhones and iPads, MacBook Pro, or a 120 Hz monitor). At 60 Hz only 2x makes sense, and MetalFX does that on its own. |
+| **Speed** | At least 30 rendered FPS, which is also Apple's recommendation. |
+| **Memory** | About 36 MiB extra at 1600×1200, 62 MiB in HDR. |
+
+- Not supported: Intel Macs and the iOS Simulator.
+- Many apps combine this with MetalFX **temporal upscaling**. That needs more: Apple7, so **A14 or M1** and newer.
+- On iPhone, set `CADisableMinimumFrameDurationOnPhone` to `true` in Info.plist, or iOS stays at 60 Hz. Low Power Mode and heat can also force 60 Hz.
+- Always ask the device: `[MTLFXFrameInterpolatorDescriptor supportsDevice:device]`.
+
+Source: Apple's [Metal Feature Set Tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf) (October 23, 2026).
+
+**It has run successfully on 120 Hz displays with M4, A19 Pro and A20 Pro**, integrated in my own apps. The demo and tests in this repository were run on an M4 Pro Mac. Other chips meet Apple's minimum but are untested.
+
+## How it works
+
+| Position | 2x | 3x | 4x |
+|---|---|---|---|
+| 0% | rendered | rendered | rendered |
+| 25% | | | **MFG shader** |
+| 33% | | **MFG shader** | |
+| 50% | MetalFX | | MetalFX |
+| 67% | | **MFG shader** | |
+| 75% | | | **MFG shader** |
+| 100% | rendered | rendered | rendered |
+
+1. **Project:** every pixel of the depth and motion textures is moved to both target positions. The nearest surface wins.
+2. **Resolve:** each output pixel is fetched from the previous and the current frame along its motion. Depth decides which of the two actually shows that surface. Where neither does, the MetalFX frame fills in.
+3. **HUD:** pixels the app draws on the MetalFX frame afterwards are detected and kept in place, bit for bit.
+
+Generated frames look smoother but do not reduce input lag. Controls still react at the rendered frame rate, plus some delay.
+
+## Try it
+
+You need an Apple silicon Mac with macOS 26 and Xcode 26 or newer.
+
+```sh
+./build.sh demo   # window, keys 1 to 4 select the factor, Q quits
+./build.sh test   # all tests, no window
+```
+
+On an M4 Pro at 1600×1200, one pair costs about 0.35 ms of GPU time on top of MetalFX. The demo check compares every generated frame with the exact image for that moment:
+
+| 1280×720, 30 rendered FPS | Mean error (0–255) | Repeating the last frame instead |
+|---|---:|---:|
+| 2x | 0.83 | 5.11 |
+| 3x | 0.64 | 5.02 |
+| 4x | 0.61 | 5.02 |
+
+That is a simple generated scene. Real games are harder.
+
+## Use it in your app
+
+Copy the files in `Sources`. `MFGPacer.h` is optional. [Demo/main.m](Demo/main.m) is a complete example, this is the core:
+
+```objc
+MFGKernels *mfg = [[MFGKernels alloc] initWithDevice:device source:contentsOfMFGmetal];
+[mfg configureWidth:inputWidth height:inputHeight output:midpoint];
+
+// Once per rendered frame, after encoding the MetalFX frame interpolator:
+MFGProjection p = {motionScale, jitter, factor == 4 ? .25f : 1/3.f, depthReversed};
+[mfg project:cb motion:motion depth:depth options:p];
+[mfg resolve:cb previous:previousColor current:color midpoint:midpoint ui:nil];
+MFGPair *pair = [mfg snapshot:cb midpoint:midpoint];
+// Now draw your HUD on the midpoint.
+
+// Present in this order, one drawable each:
+[pair draw:cb1 target:drawable1 late:NO];
+// 4x only: copy the midpoint to a drawable of its own
+[pair draw:cb2 target:drawable2 late:YES];
+// then the real frame
+```
+
+Your renderer has to provide:
+
+- the previous and current color image
+- depth (`R32Float`, `R16Float`, `Depth32Float`, `Depth32Float_Stencil8` or `Depth16Unorm`)
+- motion vectors from the current to the previous position (`RG16Float`, `RG32Float`, `RGBA16Float` or `RG16Snorm`)
+- a MetalFX output in RGBA8, BGRA8 or, for HDR, RGBA16Float
+- a `CAMetalLayer` with `framebufferOnly = NO` and three drawables
+
+The methods return `NO` or `nil` if something doesn't fit. Fall back to the plain MetalFX frame then. That is also the case for the first frame and after a camera cut.
+
+**Presenting the frames evenly is the hard part.** The demo uses a fixed pattern. `MFGPacer.h` holds the logic I use for changing frame rates, but it can't replace tuning in your own app.
+
+## Known limits
+
+- Artifacts remain, mostly at fine edges, in areas that were just uncovered, and on transparent objects without motion vectors.
+- 4x is the maximum.
+- Metal 3 command buffers only, no Metal 4 path.
+
+## Credits
+
+Idea by elixss. Code written by OpenAI's GPT Astra and Anthropic's Claude.
+
+Not affiliated with Apple. MetalFX and Metal are trademarks of Apple Inc. [MIT license](LICENSE).
