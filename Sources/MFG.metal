@@ -140,18 +140,50 @@ fragment Pair resolve(float4 position [[position]], Inputs in,
     return {half4(a.rgb,clean.b), half4(b.rgb,1), clean.rg};
 }
 
-// The app may draw its HUD onto the midpoint after the MetalFX encode. Compare
-// raw samples, before colour management, so even one-LSB text survives.
+// One-step differences across the scene can come from SDR dithering after
+// MetalFX. Copying all of them as HUD would repeat the midpoint in both inserts.
+// Count small changes and how many of those affect several channels at once.
+inline uint2 ditherVotes(half3 delta) {
+    bool3 changed = delta != 0.h;
+    bool tiny = any(changed) && all(delta < 1.5h / 255.h);
+    return uint2(tiny, tiny && any(changed & changed.yzx));
+}
+
 fragment half4 composite(float4 position [[position]],
                         texture2d<half, access::read> phase [[texture(0)]],
                         texture2d<half, access::read> base [[texture(1)]],
                         texture2d<half, access::read> final [[texture(2)]],
-                        texture2d<half, access::write> late [[texture(3)]]) {
+                        texture2d<half, access::write> late [[texture(3)]],
+                        constant uint &sdr [[buffer(0)]]) {
     uint2 xy = uint2(position.xy);
     half4 overlay = final.read(xy), early = phase.read(xy);
+    half3 clean = half3(base.read(xy).rg, early.a);
+    bool hud = any(clean != overlay.rgb);
+    if (sdr) {
+        uint2 votes = ditherVotes(abs(overlay.rgb - clean));
+#if MFG_SIMD_REDUCTIONS
+        uint2 total = simd_sum(votes);
+#else
+        // Apple5/6 support quad shuffles. Each lane checks one pixel of
+        // each 2x2 quad in an 8x4 tile, then shares its counts with the others.
+        uint2 origin = xy & ~uint2(7, 3);
+        uint2 end = min(origin + uint2(8, 4), uint2(final.get_width(), final.get_height()));
+        uint2 total = 0;
+        for (uint y = origin.y + (xy.y & 1); y < end.y; y += 2)
+            for (uint x = origin.x + (xy.x & 1); x < end.x; x += 2) {
+                uint2 p(x, y);
+                half3 ref = half3(base.read(p).rg, phase.read(p).a);
+                total += ditherVotes(abs(final.read(p).rgb - ref));
+            }
+        total += quad_shuffle_xor(total, 1);
+        total += quad_shuffle_xor(total, 2);
+#endif
+        // Leave isolated one-step changes and all larger HUD changes intact.
+        if (votes.x && total.x >= 8 && total.y) hud = false;
+    }
     // The second phase already contains its reconstructed colour. Patch
     // only the HUD pixels while the app still owns the original midpoint.
-    if (any(half3(base.read(xy).rg, early.a) != overlay.rgb)) {
+    if (hud) {
         late.write(overlay,xy);
         return overlay;
     }

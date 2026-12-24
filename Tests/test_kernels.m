@@ -205,6 +205,67 @@ static void postHUD(id<MTLDevice> d,id<MTLCommandQueue> q,MFGKernels *k,id<MTLFX
     printf("In-flight mode change verified\n");
 }
 
+// A 16-pixel pan should advance four pixels per presentation at 4x.
+// Add deterministic one-step dither after resolve, along with a fixed HUD line.
+static Pixel panPixel(int x) {
+    uint8_t c=40+((x&31)*5);
+    return (Pixel){c,240-c,30+c,255};
+}
+
+static void ditheredPan(id<MTLDevice> d,id<MTLCommandQueue> q,MFGKernels *k,id<MTLFXFrameInterpolator> fx) {
+    MTLPixelFormat raw=MTLPixelFormatRGBA8Unorm;
+    id<MTLTexture> endpoints[]={tex(d,raw,NO),tex(d,raw,NO)};
+    id<MTLTexture> mid=tex(d,raw,NO), final=tex(d,raw,NO), target=tex(d,raw,NO);
+    MTLRegion r=MTLRegionMake2D(0,0,W,H);
+    for (int y=0;y<H;y++) for (int x=0;x<W;x++) pixels[y*W+x]=panPixel(x);
+    [endpoints[0] replaceRegion:r mipmapLevel:0 withBytes:pixels bytesPerRow:4*W];
+    for (int y=0;y<H;y++) for (int x=0;x<W;x++) pixels[y*W+x]=panPixel(x-16);
+    [endpoints[1] replaceRegion:r mipmapLevel:0 withBytes:pixels bytesPerRow:4*W];
+    uint32_t seed=17;
+    for (int y=0;y<H;y++) for (int x=0;x<W;x++) {
+        int i=y*W+x;
+        pixels[i]=hud[i]=panPixel(x-8);
+        for (int c=0;c<3;c++) {
+            seed=seed*1664525u+1013904223u;
+            if ((seed>>30)==0) ((uint8_t *)&hud[i])[c]+=((seed>>29)&1) ? 1 : -1;
+        }
+        // A narrow HUD line must stay in the same place in both quarters.
+        if (x==W/2) hud[i]=(Pixel){10,250,242,255};
+    }
+    [mid replaceRegion:r mipmapLevel:0 withBytes:pixels bytesPerRow:4*W];
+    [final replaceRegion:r mipmapLevel:0 withBytes:hud bytesPerRow:4*W];
+    for (int i=0;i<IW*IH;i++) { motion[i]=(Motion){-8,0}; depth[i]=.5f; }
+    MTLRegion input=MTLRegionMake2D(0,0,IW,IH);
+    [fx.motionTexture replaceRegion:input mipmapLevel:0 withBytes:motion bytesPerRow:4*IW];
+    [fx.depthTexture replaceRegion:input mipmapLevel:0 withBytes:depth bytesPerRow:4*IW];
+    CHECK([k configureWidth:IW height:IH output:mid]);
+    MFGProjection p={{1,1},{0,0},.25f,1};
+    id<MTLCommandBuffer> cb=q.commandBuffer;
+    for (int i=0;i<2;i++) CHECK([k project:cb motion:fx.motionTexture depth:fx.depthTexture options:p]);
+    CHECK([k resolve:cb previous:endpoints[0] current:endpoints[1] midpoint:mid ui:nil]);
+    MFGPair *frames=[k snapshot:cb midpoint:mid];
+    CHECK(frames);
+    id<MTLBlitCommandEncoder> bl=cb.blitCommandEncoder;
+    [bl copyFromTexture:final toTexture:mid]; [bl endEncoding]; finish(cb);
+    for (int late=0;late<=1;late++) {
+        cb=q.commandBuffer;
+        CHECK([frames draw:cb target:target late:late]); finish(cb);
+        [target getBytes:presented bytesPerRow:4*W fromRegion:r mipmapLevel:0];
+        int wrong=0, total=0;
+        for (int y=8;y<H-8;y++) for (int x=24;x<W-24;x++) {
+            int i=y*W+x;
+            if (x==W/2) { CHECK(!memcmp(&presented[i],&hud[i],4)); continue; }
+            Pixel want=panPixel(x-(late ? 12 : 4));
+            Pixel got=presented[i];
+            wrong+=abs(got.r-want.r)>1 || abs(got.g-want.g)>1 || abs(got.b-want.b)>1;
+            total++;
+        }
+        printf("SDR pan %s: %.2f%% missed the quarter position\n",late?"late":"early",100.*wrong/total);
+        CHECK(wrong<total/50); // At least 98% of the scene must follow the pan.
+    }
+    [k releaseScratch];
+}
+
 // HDR output: PQ values in half floats, in a one-slice array. Pixels
 // the app changed after the midpoint must survive bit by bit in both phases,
 // everything else must come from the reconstruction, also above 1.0.
@@ -264,7 +325,7 @@ static void hdr(id<MTLDevice> d,id<MTLCommandQueue> q,MFGKernels *k,id<MTLFXFram
 
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc==3) { W=atoi(argv[1]); H=atoi(argv[2]); }
-    CHECK((argc==1 || argc==3) && W>=1120 && H>=540 && W<=3000 && H<=1440 && !(W&1) && !(H&1));
+    CHECK((argc==1 || argc==3) && W>=1024 && H>=540 && W<=3000 && H<=1440 && !(W&1) && !(H&1));
     hudY=MIN(510,H-180);
     IW=W/2; IH=H/2;
     pixels=calloc(W*H,sizeof(Pixel)); presented=calloc(W*H,sizeof(Pixel)); hud=calloc(W*H,sizeof(Pixel));
@@ -349,6 +410,17 @@ int main(int argc, char **argv) { @autoreleasepool {
     printf("4x including midpoint MAE %.3f\n",
         (metrics[2].error+metrics[4].error)/(3*(metrics[2].n+metrics[4].n)));
     postHUD(d,q,k,fx);
+    ditheredPan(d,q,k,fx);
+    if ([d supportsFamily:MTLGPUFamilyApple7]) {
+        // Exercise the older GPU path even when this Mac supports SIMD reductions.
+        NSString *quadSource=[@"#undef MFG_SIMD_REDUCTIONS\n#define MFG_SIMD_REDUCTIONS 0\n"
+                              stringByAppendingString:source];
+        MFGKernels *quad=[[MFGKernels alloc] initWithDevice:d source:quadSource];
+        CHECK(quad);
+        quad.budget=k.budget;
+        puts("Quad shuffle path");
+        ditheredPan(d,q,quad,fx);
+    }
     hdr(d,q,k,fx);
     return 0;
 }}

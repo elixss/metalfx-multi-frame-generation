@@ -48,6 +48,8 @@ static void keepUntilCompleted(id<MTLCommandBuffer> cb, id resources, id view) {
     [enc setFragmentTexture:_clean atIndex:1];
     [enc setFragmentTexture:_midpoint atIndex:2];
     [enc setFragmentTexture:_last atIndex:3];
+    uint32_t sdr = _midpoint.pixelFormat != MTLPixelFormatRGBA16Float;
+    [enc setFragmentBytes:&sdr length:sizeof sdr atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     return YES;
@@ -82,7 +84,9 @@ static void keepUntilCompleted(id<MTLCommandBuffer> cb, id resources, id view) {
         _frequency = 1e9; // Resolved MTLCounterResultTimestamp is in nanoseconds.
     }
     NSError *error = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.preprocessorMacros = @{@"MFG_SIMD_REDUCTIONS": @([device supportsFamily:MTLGPUFamilyApple7] ? 1 : 0)};
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:options error:&error];
     _library = lib;
     if (lib) {
         MTLPixelFormat fields[] = {MTLPixelFormatRG16Float, MTLPixelFormatR16Float};
@@ -108,7 +112,7 @@ static void keepUntilCompleted(id<MTLCommandBuffer> cb, id resources, id view) {
     return [_device newRenderPipelineStateWithDescriptor:pd error:error];
 }
 
-// Two channels at the precision of the output, so the HUD test stays exact.
+// Keep the pre-HUD reference at the precision of the output.
 static MTLPixelFormat cleanFormat(MTLPixelFormat raw) {
     return raw == MTLPixelFormatRGBA16Float ? MTLPixelFormatRG16Float : MTLPixelFormatRG8Unorm;
 }
