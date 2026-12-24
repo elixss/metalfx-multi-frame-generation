@@ -266,6 +266,82 @@ static void ditheredPan(id<MTLDevice> d,id<MTLCommandQueue> q,MFGKernels *k,id<M
     [k releaseScratch];
 }
 
+// The app feeds linear RGB to MetalFX and encodes the midpoint for HDR10
+// afterwards. Precomputed BT.2020/PQ values exercise an independent reference,
+// including saturated colours, deep shadows and highlights above linear 1.
+typedef struct { __fp16 r,g,b,a; } HDRPixel;
+static void hdrPan(id<MTLDevice> d,id<MTLCommandQueue> q,MFGKernels *k,id<MTLFXFrameInterpolator> fx) {
+    const HDRPixel linear[]={
+        {0,0,0,1},{1,1,1,1},{.125,.25,.5,1},{1,0,0,1},{0,1,0,1},
+        {0,0,1,1},{2,4,8,1},{.001,.002,.003,1},{4,.01,.4,1},{10,10,10,1}
+    };
+    const HDRPixel pq120[]={
+        {0,0,0,1},{.5263672,.5263672,.5263672,1},{.3647461,.3908691,.4521484,1},
+        {.4799805,.2851562,.1872559,1},{.4182129,.5180664,.3039551,1},
+        {.2504883,.1663818,.5151367,1},{.6381836,.6694336,.7412109,1},
+        {.0775757,.0880127,.102417,1},{.6230469,.4064941,.4421387,1},{.7714844,.7714844,.7714844,1}
+    };
+    const HDRPixel pq300[]={
+        {0,0,0,1},{.6220703,.6220703,.6220703,1},{.4489746,.4772949,.543457,1},
+        {.5727539,.3601074,.2467041,1},{.5068359,.612793,.3813477,1},
+        {.3208008,.2216797,.6103516,1},{.7373047,.769043,.8408203,1},
+        {.1106567,.1241455,.1425781,1},{.7216797,.4941406,.5327148,1},{.871582,.871582,.871582,1}
+    };
+    enum { Count=sizeof linear/sizeof *linear };
+    const HDRPixel line={.6,.25,.1,1};
+    MTLPixelFormat format=MTLPixelFormatRGBA16Float;
+    id<MTLTexture> old=tex(d,format,NO), now=tex(d,format,NO), mid=tex(d,format,NO);
+    id<MTLTexture> final=tex(d,format,NO), out=tex(d,format,NO);
+    HDRPixel *image=calloc(W*H,sizeof *image);
+    MTLRegion r=MTLRegionMake2D(0,0,W,H);
+    // 24 pixels of travel gives integral positions in both 3x and 4x.
+    for (int step=0;step<2;step++) {
+        for (int y=0;y<H;y++) for (int x=0;x<W;x++)
+            image[y*W+x]=linear[(x+3*Count-24*step)%Count];
+        id<MTLTexture> endpoint=step ? now : old;
+        [endpoint replaceRegion:r mipmapLevel:0 withBytes:image bytesPerRow:sizeof(*image)*W];
+    }
+    for (int i=0;i<IW*IH;i++) { motion[i]=(Motion){-12,0}; depth[i]=.5f; }
+    MTLRegion input=MTLRegionMake2D(0,0,IW,IH);
+    [fx.motionTexture replaceRegion:input mipmapLevel:0 withBytes:motion bytesPerRow:4*IW];
+    [fx.depthTexture replaceRegion:input mipmapLevel:0 withBytes:depth bytesPerRow:4*IW];
+    NSUInteger budget=k.budget;
+    k.budget=W*H*28+IW*IH*20;
+    k.linearHDRToPQ=YES;
+    CHECK([k configureWidth:IW height:IH output:mid]);
+    for (int factor=3;factor<=4;factor++) {
+        const HDRPixel *pq=factor==3 ? pq120 : pq300;
+        for (int y=0;y<H;y++) for (int x=0;x<W;x++) image[y*W+x]=linear[(x+2*Count-12)%Count];
+        [mid replaceRegion:r mipmapLevel:0 withBytes:image bytesPerRow:sizeof(*image)*W];
+        for (int y=0;y<H;y++) for (int x=0;x<W;x++) image[y*W+x]=x==W/2 ? line : pq[(x+2*Count-12)%Count];
+        [final replaceRegion:r mipmapLevel:0 withBytes:image bytesPerRow:sizeof(*image)*W];
+        MFGProjection p={{1,1},{0,0},1.f/factor,1};
+        id<MTLCommandBuffer> cb=q.commandBuffer;
+        for (int i=0;i<2;i++) CHECK([k project:cb motion:fx.motionTexture depth:fx.depthTexture options:p]);
+        CHECK([k resolve:cb previous:old current:now midpoint:mid ui:nil]);
+        MFGPair *pair=[k snapshot:cb midpoint:mid];
+        CHECK(pair);
+        id<MTLBlitCommandEncoder> bl=cb.blitCommandEncoder;
+        [bl copyFromTexture:final toTexture:mid]; [bl endEncoding]; finish(cb);
+        for (int late=0;late<=1;late++) {
+            cb=q.commandBuffer;
+            CHECK([pair draw:cb target:out late:late]); finish(cb);
+            [out getBytes:image bytesPerRow:sizeof(*image)*W fromRegion:r mipmapLevel:0];
+            int shift=late ? 24-24/factor : 24/factor;
+            for (int y=8;y<H-8;y++) for (int x=32;x<W-32;x++) {
+                HDRPixel got=image[y*W+x], want=pq[(x-shift)%Count];
+                if (x==W/2) { CHECK(!memcmp(&got,&line,sizeof line)); continue; }
+                CHECK(fabsf(got.r-want.r)<.001f && fabsf(got.g-want.g)<.001f && fabsf(got.b-want.b)<.001f && got.a==1);
+            }
+        }
+        printf("%dx linear HDR pan, PQ values and fixed HUD verified\n",factor);
+    }
+    [k releaseScratch];
+    k.linearHDRToPQ=NO;
+    k.budget=budget;
+    free(image);
+}
+
 // HDR output: PQ values in half floats, in a one-slice array. Pixels
 // the app changed after the midpoint must survive bit by bit in both phases,
 // everything else must come from the reconstruction, also above 1.0.
@@ -421,6 +497,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         puts("Quad shuffle path");
         ditheredPan(d,q,quad,fx);
     }
+    hdrPan(d,q,k,fx);
     hdr(d,q,k,fx);
     return 0;
 }}

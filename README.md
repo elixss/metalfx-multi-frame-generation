@@ -43,7 +43,7 @@ Source: Apple's [Metal Feature Set Tables](https://developer.apple.com/metal/Met
 
 1. **Project** moves each depth and motion sample to both target positions. The nearest surface wins.
 2. **Resolve** follows the motion vector to sample the previous and current frames. Depth decides which frame shows that surface. Where neither does, the MetalFX midpoint fills in.
-3. **HUD detection** compares the MetalFX midpoint before and after the app draws its overlay. MFG keeps detected HUD pixels in place on both generated frames. In SDR it filters out widespread changes of one 8-bit level that look like dithering. HDR retains the exact RGB comparison.
+3. **HUD detection** compares the MetalFX midpoint before and after the app draws its overlay. MFG keeps detected HUD pixels in place on both generated frames. In SDR it filters out widespread changes of one 8-bit level that look like dithering. HDR uses the exact RGB comparison, unless you enable [`linearHDRToPQ`](#hdr).
 
 Generated frames look smoother but do not reduce input lag. Controls still react at the rendered frame rate, plus some delay.
 
@@ -74,7 +74,7 @@ The [4x pan test](Tests/test_kernels.m) moves a pattern 16 pixels between render
 
 Copy the files in `Sources`. `MFGPacer.h` is optional. See [Demo/main.m](Demo/main.m) for a complete example.
 
-**Upgrading an existing integration?** Update [MFG.metal](Sources/MFG.metal) and [MFGKernels.m](Sources/MFGKernels.m) together. The composite shader now reads an SDR flag from fragment buffer 0. The public API is unchanged.
+**Upgrading an existing integration?** Update [MFG.metal](Sources/MFG.metal) and [MFGKernels.m](Sources/MFGKernels.m) together. The composite shader reads an SDR flag from fragment buffer 0, and HDR has a shader of its own. The only new API is the optional `linearHDRToPQ`, off by default.
 
 ```objc
 MFGKernels *mfg = [[MFGKernels alloc] initWithDevice:device source:contentsOfMFGmetal];
@@ -104,12 +104,28 @@ Your renderer has to provide:
 
 The methods return `NO` or `nil` if something doesn't fit. Fall back to the plain MetalFX frame then. That is also the case for the first frame and after a camera cut.
 
+### HDR
+
+There are two cases for an RGBA16Float midpoint:
+
+- **MetalFX already gets PQ colors:** nothing to do.
+- **MetalFX gets linear BT.709 colors and your app converts the finished frame to HDR10 (BT.2020, PQ) afterwards:** turn on the option below, before `configure`.
+
+```objc
+mfg.linearHDRToPQ = YES;
+```
+
+Without it, the conversion changes every pixel, the HUD detection takes the whole image for an overlay, and 3x and 4x repeat the midpoint. The motion then looks like 60 FPS or less. With it, MFG converts its own two frames and compares the HUD against the converted image.
+
+It reads the paper white from the image itself, in 10-nit steps from 100 to 500 nits, where linear 1.0 is paper white. Your conversion must be exactly that, without extra tone mapping or dithering. If it isn't, the image stays correct but the generated frames repeat the midpoint again. The option has no effect in SDR or with a separate `uiTexture`.
+
 **Presenting the frames evenly is the hard part.** The demo uses a fixed pattern. `MFGPacer.h` holds the logic I use for changing frame rates, but it can't replace tuning in your own app.
 
 ## Known limits
 
 - Artifacts remain, mostly at fine edges, in areas that were just uncovered, and on transparent objects without motion vectors.
 - Very faint SDR overlay details can blend into the dither pattern and escape HUD detection.
+- `linearHDRToPQ` only knows the plain BT.709 to HDR10 conversion described under [HDR](#hdr).
 - 4x is the maximum.
 - Metal 3 command buffers only, no Metal 4 path.
 

@@ -189,3 +189,67 @@ fragment half4 composite(float4 position [[position]],
     }
     return half4(early.rgb,1);
 }
+
+// For apps whose final HDR10 pass maps linear BT.709 to BT.2020, then to PQ.
+// Apply it after reconstruction, including to the reference used to detect HUD.
+// BT.2087 matrix and BT.2100 inverse EOTF. Keep the powers in float precision.
+inline half3 hdr10(half3 rgb, float white) {
+    float3 c = float3(rgb);
+    float3 wide = float3(dot(c, float3(.627404f, .329283f, .043313f)),
+                         dot(c, float3(.069097f, .919540f, .011363f)),
+                         dot(c, float3(.016392f, .088013f, .895595f)));
+    float3 l = pow(saturate(wide * (white / 10000.f)), 2610.f / 16384.f);
+    return half3(pow((.8359375f + 18.8515625f*l) / (1.f + 18.6875f*l), 2523.f / 32.f));
+}
+
+struct HDRVertex {
+    float4 position [[position]];
+    float white [[flat]];
+};
+
+// Match the active paper white directly from the two versions of the same
+// midpoint. It can change while the app runs. Sample away from the screen
+// edges and use a majority vote over 10-nit steps from 100 to 500 nits.
+// This runs on the three vertices of a single triangle, with no CPU readback.
+vertex HDRVertex hdrTriangle(uint id [[vertex_id]],
+                             texture2d<half, access::read> phase [[texture(0)]],
+                             texture2d<half, access::read> base [[texture(1)]],
+                             texture2d<half, access::read> final [[texture(2)]]) {
+    uint2 size(final.get_width(), final.get_height());
+    float white = 0;
+    int votes = 0;
+    for (uint i = 0; i < 16; ++i) {
+        uint2 xy = (uint2(i % 4, i / 4) + 1) * size / 5;
+        float3 rgb = float3(half3(base.read(xy).rg, phase.read(xy).a));
+        float green = dot(rgb, float3(.069097f, .919540f, .011363f));
+        float code = final.read(xy).g;
+        if (green < .0001f || code <= 0 || code >= 1) continue;
+        float p = pow(code, 32.f / 2523.f);
+        float nits = 10000.f * pow(max(0.f, p - .8359375f) / (18.8515625f - 18.6875f*p), 16384.f / 2610.f);
+        float estimate = round((nits/green) * .1f) * 10.f;
+        if (estimate < 100 || estimate > 500) continue;
+        if (!votes) white = estimate;
+        votes += estimate == white ? 1 : -1;
+    }
+    return {float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1), votes ? white : 0};
+}
+
+// The app owns both the real frame and the midpoint. Convert only our
+// two linear inserts. Larger differences in the final midpoint belong to the
+// HUD or a fade. Keep those pixels verbatim at their final screen location.
+fragment half4 hdrComposite(HDRVertex in [[stage_in]],
+                            texture2d<half, access::read> phase [[texture(0)]],
+                            texture2d<half, access::read> base [[texture(1)]],
+                            texture2d<half, access::read> final [[texture(2)]],
+                            texture2d<half, access::read_write> late [[texture(3)]]) {
+    uint2 xy = uint2(in.position.xy);
+    half4 overlay = final.read(xy), early = phase.read(xy);
+    half3 clean = hdr10(half3(base.read(xy).rg, early.a), in.white);
+    if (!in.white || any(abs(overlay.rgb - clean) > 1.h / 2048.h)) {
+        late.write(overlay, xy);
+        return overlay;
+    }
+    half3 last = late.read(xy).rgb;
+    late.write(half4(hdr10(last, in.white), 1), xy);
+    return half4(hdr10(early.rgb, in.white), 1);
+}

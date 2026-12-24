@@ -17,6 +17,10 @@ typedef struct {
 // Largest estimated scratch set that configure accepts, 68 MiB by default.
 // Per input pixel 20 bytes, per output pixel 14 (SDR) or 28 (HDR).
 @property(nonatomic) NSUInteger budget;
+// Off by default. Enable only if the app converts a linear BT.709 midpoint to
+// HDR10 PQ after resolve. Applies to RGBA16Float pairs without a separate UI
+// layer. Set it before configure.
+@property(nonatomic) BOOL linearHDRToPQ;
 @property(nonatomic, copy) void (^timing)(double seconds, BOOL projection);
 @property(nonatomic, readonly) id<MTLTexture> early;
 @property(nonatomic, readonly) id<MTLTexture> late;

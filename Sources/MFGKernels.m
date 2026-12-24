@@ -21,6 +21,7 @@ static void keepUntilCompleted(id<MTLCommandBuffer> cb, id resources, id view) {
 @interface MFGPair ()
 @property(nonatomic, strong) id<MTLTexture> midpoint, clean, first, last;
 @property(nonatomic, strong) id<MTLRenderPipelineState> pipeline;
+@property(nonatomic) BOOL linearHDRToPQ;
 @end
 
 @implementation MFGPair
@@ -48,8 +49,14 @@ static void keepUntilCompleted(id<MTLCommandBuffer> cb, id resources, id view) {
     [enc setFragmentTexture:_clean atIndex:1];
     [enc setFragmentTexture:_midpoint atIndex:2];
     [enc setFragmentTexture:_last atIndex:3];
-    uint32_t sdr = _midpoint.pixelFormat != MTLPixelFormatRGBA16Float;
-    [enc setFragmentBytes:&sdr length:sizeof sdr atIndex:0];
+    if (_linearHDRToPQ) {
+        [enc setVertexTexture:_first atIndex:0];
+        [enc setVertexTexture:_clean atIndex:1];
+        [enc setVertexTexture:_midpoint atIndex:2];
+    } else {
+        uint32_t sdr = _midpoint.pixelFormat != MTLPixelFormatRGBA16Float;
+        [enc setFragmentBytes:&sdr length:sizeof sdr atIndex:0];
+    }
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
     return YES;
@@ -58,7 +65,7 @@ static void keepUntilCompleted(id<MTLCommandBuffer> cb, id resources, id view) {
 
 @implementation MFGKernels {
     id<MTLDevice> _device;
-    id<MTLRenderPipelineState> _project, _projectDepth, _resolve, _composite;
+    id<MTLRenderPipelineState> _project, _projectDepth, _resolve, _composite, _hdrComposite;
     id<MTLBuffer> _owners;
     NSArray *_allocation;
     id<MTLTexture> _motion[2], _depth[2], _lateFrames[2];
@@ -106,7 +113,7 @@ static void keepUntilCompleted(id<MTLCommandBuffer> cb, id resources, id view) {
                                  count:(unsigned)count error:(NSError **)error {
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
     pd.label = name;
-    pd.vertexFunction = [_library newFunctionWithName:@"triangle"];
+    pd.vertexFunction = [_library newFunctionWithName:[name isEqual:@"hdrComposite"] ? @"hdrTriangle" : @"triangle"];
     pd.fragmentFunction = [_library newFunctionWithName:name];
     for (unsigned i=0; i<count; ++i) pd.colorAttachments[i].pixelFormat = formats[i];
     return [_device newRenderPipelineStateWithDescriptor:pd error:error];
@@ -151,13 +158,17 @@ static MTLPixelFormat cleanFormat(MTLPixelFormat raw) {
     MTLPixelFormat format = texture.pixelFormat, raw;
     if (format == MTLPixelFormatRGBA8Unorm || format == MTLPixelFormatRGBA8Unorm_sRGB) raw = MTLPixelFormatRGBA8Unorm;
     else if (format == MTLPixelFormatBGRA8Unorm || format == MTLPixelFormatBGRA8Unorm_sRGB) raw = MTLPixelFormatBGRA8Unorm;
-    else if (format == MTLPixelFormatRGBA16Float) raw = format; // HDR10, PQ encoded.
+    else if (format == MTLPixelFormatRGBA16Float) raw = format;
     else return NO;
     // Bytes per input pixel: 8 owners, 2x4 motion, 2x2 depth. Per output
     // pixel: 4 early, 2x4 late, 2 clean, or twice that for HDR. This is all
     // of it, HUD included.
     NSUInteger perPixel = raw == MTLPixelFormatRGBA16Float ? 28 : 14;
     if (!w || !h || !x || !y || w*h >= (1<<21) || w*h*20 + x*y*perPixel > _budget) return NO;
+    if (_linearHDRToPQ && raw == MTLPixelFormatRGBA16Float && !_hdrComposite) {
+        _hdrComposite = [self pipeline:@"hdrComposite" formats:&raw count:1 error:nil];
+        if (!_hdrComposite) return NO;
+    }
     if (_owners && _motion[0].width == w && _motion[0].height == h &&
         _early.width == x && _early.height == y && _early.pixelFormat == format) return YES;
     [self releaseScratch];
@@ -310,7 +321,9 @@ static id<MTLTexture> rawView(id<MTLTexture> mid) {
     id<MTLTexture> source = _recordedRaw;
     if (!cb || !mid || _recorded != mid || !source || source.pixelFormat != _rawEarly.pixelFormat) return nil;
     MFGPair *pair = [MFGPair new];
-    pair.pipeline = _composite;
+    pair.linearHDRToPQ = _linearHDRToPQ && !_params.ui && source.pixelFormat == MTLPixelFormatRGBA16Float;
+    pair.pipeline = pair.linearHDRToPQ ? _hdrComposite : _composite;
+    if (!pair.pipeline) return nil;
     pair.midpoint = source;
     pair.clean = _clean;
     pair.first = _rawEarly;
